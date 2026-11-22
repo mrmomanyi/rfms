@@ -1,4 +1,5 @@
 from django.contrib import admin, messages
+from django.db.models import Count
 from django.utils import timezone
 
 from .models import County, Measurement, SubCounty, Tree, TreeEvent, TreeSpecies
@@ -32,12 +33,12 @@ class TreeAdmin(admin.ModelAdmin):
     list_select_related = ('species', 'county', 'subcounty')
     autocomplete_fields = ('species', 'county', 'subcounty', 'registered_by')
     date_hierarchy = 'registration_date'
-    readonly_fields = ('tree_id', 'last_updated', 'verified_by', 'verified_at')
+    readonly_fields = ('tree_id', 'last_updated', 'verified_by', 'verified_at', 'gps_accuracy_m')
     inlines = [MeasurementInline, TreeEventInline]
     actions = ['mark_verified', 'mark_rejected', 'mark_pending']
     fieldsets = (
         ('Tree', {'fields': ('tree_id', 'species', 'forest_category', 'tree_status', 'planting_date')}),
-        ('Location', {'fields': ('latitude', 'longitude', 'county', 'subcounty', 'plot_name')}),
+        ('Location', {'fields': ('latitude', 'longitude', 'gps_accuracy_m', 'county', 'subcounty', 'plot_name')}),
         ('Contributor', {'fields': ('contributor_type', 'contributor_name')}),
         ('Review', {'fields': ('verification_status', 'verified_by', 'verified_at')}),
         ('Record', {'fields': ('registration_date', 'registered_by', 'is_active', 'last_updated')}),
@@ -109,10 +110,12 @@ class SubCountyAdmin(admin.ModelAdmin):
 
 @admin.register(TreeSpecies)
 class TreeSpeciesAdmin(admin.ModelAdmin):
-    list_display = ('name', 'scientific_name', 'wood_density', 'density_source')
+    list_display = ('name', 'scientific_name', 'wood_density', 'needs_review', 'tree_count')
+    list_filter = ('needs_review',)
     search_fields = ('name', 'scientific_name')
+    actions = ['mark_reviewed']
     fieldsets = (
-        (None, {'fields': ('name', 'scientific_name')}),
+        (None, {'fields': ('name', 'scientific_name', 'needs_review')}),
         ('Biomass equation input', {'fields': ('wood_density', 'density_source')}),
         ('Growth curve (optional, empty uses generic defaults)', {
             'fields': ('growth_dbh_max_cm', 'growth_dbh_k', 'growth_height_max_m',
@@ -121,6 +124,18 @@ class TreeSpeciesAdmin(admin.ModelAdmin):
             'classes': ('collapse',),
             'fields': ('carbon_sequestration_rate', 'oxygen_production_rate')}),
     )
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(_trees=Count('tree'))
+
+    @admin.display(description='Trees', ordering='_trees')
+    def tree_count(self, obj):
+        return obj._trees
+
+    @admin.action(description='Mark selected species as reviewed')
+    def mark_reviewed(self, request, queryset):
+        count = queryset.update(needs_review=False)
+        self.message_user(request, f'{count} species marked as reviewed.', messages.SUCCESS)
 
 
 @admin.register(Measurement)

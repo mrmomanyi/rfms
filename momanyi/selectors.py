@@ -4,9 +4,11 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from . import services
-from .models import Tree
+from .models import Tree, TreeSpecies
+from .species_names import prepare_entry
 
 _CACHE_KEYS = ('rfms:scorecard:0', 'rfms:scorecard:1')
+_SPECIES_KEY = 'rfms:species-index'
 
 
 def alive_trees():
@@ -36,3 +38,19 @@ def get_scorecard():
         if seconds:
             cache.set(key, card, seconds)
     return card
+
+
+def species_entries(use_cache=True):
+    """Every species in the form used for fast suggestions. Cached briefly and cleared on any change."""
+    seconds = getattr(settings, 'RFMS_SPECIES_CACHE_SECONDS', 60) if use_cache else 0
+    entries = cache.get(_SPECIES_KEY) if seconds else None
+    if entries is None:
+        entries = [prepare_entry(pk, name, scientific)
+                   for pk, name, scientific in TreeSpecies.objects.values_list('id', 'name', 'scientific_name')]
+        if seconds:
+            cache.set(_SPECIES_KEY, entries, seconds)
+    return entries
+
+
+def invalidate_species_index():
+    cache.delete(_SPECIES_KEY)

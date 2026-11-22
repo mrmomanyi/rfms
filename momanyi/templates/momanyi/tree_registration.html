@@ -17,7 +17,9 @@
 
 <form method="post" action="{% url 'tree_registration' %}" id="tree-registration-form" novalidate
       data-check-url="{% url 'check_coordinate_availability' %}"
-      data-subcounties-url="{% url 'get_subcounties' %}">
+      data-subcounties-url="{% url 'get_subcounties' %}"
+      data-species-url="{% url 'species_search' %}"
+      data-max-accuracy="{{ max_gps_accuracy }}">
     {% csrf_token %}
     <input type="hidden" id="coords-validated" value="false">
 
@@ -51,13 +53,28 @@
         <h2>2. About the tree</h2>
         <div class="form-grid">
             <div class="field">
-                <label for="species">Tree species *</label>
-                <select id="species" name="species" required>
-                    <option value="">Select species</option>
-                    {% for sp in species %}
-                    <option value="{{ sp.pk }}" {% if posted.species == sp.pk|stringformat:"d" %}selected{% endif %}>{{ sp.name }}</option>
-                    {% endfor %}
-                </select>
+                <label for="species-name">Tree species *</label>
+                <input type="text" id="species-name" name="species_name" maxlength="100" required
+                       autocomplete="off" role="combobox" aria-expanded="false"
+                       aria-controls="species-results" aria-autocomplete="list"
+                       placeholder="Type a few letters, e.g. Grevillea"
+                       value="{{ posted.species_name }}">
+                <div id="species-results" class="search-results" role="listbox" aria-label="Suggested species"></div>
+                <p class="help">Choose a suggestion so the same species is not recorded under two spellings. Small spelling mistakes still find the right name.</p>
+                {% if similar_species %}
+                <div class="note" role="alert">
+                    <strong>Did you mean one of these?</strong>
+                    <div class="chips">
+                        {% for s in similar_species %}
+                        <button type="button" class="chip" data-fill="{{ s.label }}">{{ s.label }}</button>
+                        {% endfor %}
+                    </div>
+                    <label style="font-weight:500;margin:0.7rem 0 0">
+                        <input type="checkbox" name="confirm_new_species" value="1" style="width:auto">
+                        No, &ldquo;{{ posted.species_name }}&rdquo; is a different species. Add it as new.
+                    </label>
+                </div>
+                {% endif %}
             </div>
             <div class="field">
                 <label for="forest-category">Forest category *</label>
@@ -94,94 +111,48 @@
         </div>
     </div>
 
-    <div class="card">
-        <h2>3. Set the exact location</h2>
-        <div class="method-tabs" role="tablist" aria-label="Ways to set the location">
-            <button type="button" class="method-tab active" role="tab" aria-selected="true" data-method="search">Search a place</button>
-            <button type="button" class="method-tab" role="tab" aria-selected="false" data-method="gps">Use GPS</button>
-            <button type="button" class="method-tab" role="tab" aria-selected="false" data-method="manual">Enter coordinates</button>
-            <button type="button" class="method-tab" role="tab" aria-selected="false" data-method="map">Click on the map</button>
+        <div class="card">
+        <h2>3. Capture the tree's location with GPS</h2>
+        <div class="note note-info">
+            Stand next to the tree, outdoors, and press the button. The location can only be taken from your
+            device's GPS. Typed or clicked coordinates are not accepted, so every tree is where it is recorded.
+            A reading within {{ max_gps_accuracy }} m is needed. A phone usually reaches this within half a minute.
+        </div>
+        <div class="actions">
+            <button type="button" id="capture-gps-btn" class="btn btn-primary">Capture my location</button>
         </div>
 
-        <div id="method-search" class="method-panel active">
-            <div class="search-row">
-                <input type="search" id="location-search" placeholder="Search for a place in Kenya" autocomplete="off" aria-label="Search for a place">
-                <button type="button" id="search-btn" class="btn btn-primary">Search</button>
-            </div>
-            <div id="search-results" class="search-results"></div>
-            <div class="chips">
-                <strong>Quick search:</strong>
-                <button type="button" class="chip" data-place="Nairobi National Park">Nairobi National Park</button>
-                <button type="button" class="chip" data-place="Kakamega Forest">Kakamega Forest</button>
-                <button type="button" class="chip" data-place="Aberdare Forest">Aberdare Forest</button>
-                <button type="button" class="chip" data-place="Mount Kenya">Mount Kenya</button>
-            </div>
+        <div class="validation-box" id="coordinate-validation-status" style="margin-top:1rem" role="status" aria-live="polite">
+            <div><span class="validation-icon" aria-hidden="true">⚠️</span> <span class="validation-text">No location captured yet</span></div>
         </div>
 
-        <div id="method-gps" class="method-panel">
-            <button type="button" id="current-location-btn" class="btn btn-primary">Get my current location</button>
-            <p class="help" style="margin-top:0.75rem">Stand next to the tree, outdoors with a clear view of the sky, and hold the device steady.</p>
-            <p><span id="gps-quality-text">GPS ready</span> &middot; <span id="accuracy-value">Accuracy: not measured</span></p>
-        </div>
-
-        <div id="method-manual" class="method-panel">
-            <div class="form-grid">
-                <div class="field">
-                    <label for="manual-latitude">Latitude</label>
-                    <input type="text" id="manual-latitude" inputmode="decimal" placeholder="e.g. -1.286389">
-                </div>
-                <div class="field">
-                    <label for="manual-longitude">Longitude</label>
-                    <input type="text" id="manual-longitude" inputmode="decimal" placeholder="e.g. 36.817223">
-                </div>
-            </div>
-            <div class="actions">
-                <button type="button" id="apply-coords-btn" class="btn btn-primary">Apply to map</button>
-                <button type="button" id="paste-coords-btn" class="btn btn-secondary">Paste from clipboard</button>
-                <button type="button" id="clear-coords-btn" class="btn btn-secondary">Clear</button>
-            </div>
-            <p class="help">Use decimal degrees, as given by most GPS devices and phones.</p>
-        </div>
-
-        <div id="method-map" class="method-panel">
-            <p>Click the exact spot of the tree on the map below. Drag the marker to fine-tune it.</p>
-        </div>
-
-        <h3 style="margin-top:1rem">Final coordinates</h3>
-        <div class="validation-box" id="coordinate-validation-status">
-            <div><span class="validation-icon" aria-hidden="true">⚠️</span> <span class="validation-text">Coordinates not yet validated</span></div>
-            <button type="button" id="validate-coords-btn" class="btn btn-primary btn-sm">Validate location</button>
-        </div>
+        <input type="hidden" id="coords-validated" value="false">
+        <input type="hidden" id="gps-token" name="gps_token" value="{{ posted.gps_token }}">
         <div class="form-grid">
             <div class="field">
-                <label for="latitude">Latitude *</label>
-                <input type="text" id="latitude" name="latitude" readonly required value="{{ posted.latitude }}">
+                <label for="latitude">Latitude</label>
+                <input type="text" id="latitude" name="latitude" readonly required tabindex="-1" value="{{ posted.latitude }}">
             </div>
             <div class="field">
-                <label for="longitude">Longitude *</label>
-                <input type="text" id="longitude" name="longitude" readonly required value="{{ posted.longitude }}">
+                <label for="longitude">Longitude</label>
+                <input type="text" id="longitude" name="longitude" readonly required tabindex="-1" value="{{ posted.longitude }}">
             </div>
         </div>
-        <p><strong>Place:</strong> <span id="address-text">No location selected</span><br><small id="place-details"></small></p>
-        <div class="actions">
-            <button type="button" id="copy-coords-btn" class="btn btn-secondary btn-sm">Copy coordinates</button>
-            <button type="button" id="clear-location-btn" class="btn btn-secondary btn-sm">Clear location</button>
-        </div>
+        <p><strong>Accuracy:</strong> <span id="accuracy-value">not measured</span><br>
+           <strong>Place:</strong> <span id="address-text">No location selected</span><br>
+           <small id="place-details"></small></p>
 
         <div class="map-tools" style="margin-top:1rem">
             <button type="button" id="zoom-in-btn" class="btn btn-secondary btn-sm" aria-label="Zoom in">+</button>
             <button type="button" id="zoom-out-btn" class="btn btn-secondary btn-sm" aria-label="Zoom out">−</button>
-            <button type="button" id="reset-view-btn" class="btn btn-secondary btn-sm">Reset view</button>
             <label style="display:inline-flex;align-items:center;gap:0.4rem;margin:0 0 0 0.6rem;font-weight:500">
                 <input type="checkbox" id="toggle-satellite" style="width:auto"> Satellite view
             </label>
-            <span class="muted" style="margin-left:auto">Selected: <span id="current-coords">0.000000, 0.000000</span> &middot; Cursor: <span id="cursor-coords">–</span></span>
         </div>
         <div id="map-wrap">
-            <div id="map" aria-label="Map for choosing the tree location"></div>
-            <div id="map-loader" class="map-loader"><div class="spinner"></div><p>Loading…</p></div>
+            <div id="map" aria-label="Map showing the captured location"></div>
         </div>
-        <p class="help">Marker at: <span id="map-lat">0.000000</span>, <span id="map-lng">0.000000</span></p>
+        <p class="help">The map only shows where your device says you are. It cannot be used to set the location.</p>
     </div>
 
     <div class="card">
@@ -208,9 +179,9 @@
     <div class="card">
         <h2>5. Check and submit</h2>
         <ul class="checklist" aria-live="polite">
-            <li id="check-coords">❌ Coordinates validated (unique location)</li>
-            <li id="check-species">❌ Tree species selected</li>
-            <li id="check-location">❌ Location information complete</li>
+            <li id="check-coords">❌ Location captured with GPS</li>
+            <li id="check-species">❌ Tree species entered</li>
+            <li id="check-location">❌ County, sub-county and plot complete</li>
             <li id="check-contributor">❌ Contributor information complete</li>
         </ul>
         <div class="note note-info">
@@ -225,4 +196,21 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
         integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script src="{% static 'momanyi/js/registration.js' %}"></script>
+
+<script src="{% static 'momanyi/js/registration.js' %}"></script>
+<script>
+    // Shows a warning if the page script above did not load or stopped on an error
+    window.addEventListener('load', function () {
+        if (window.__rfmsRegistrationLoaded) return;
+        var form = document.getElementById('tree-registration-form');
+        if (!form) return;
+        var box = document.createElement('div');
+        box.className = 'alert alert-error';
+        box.setAttribute('role', 'alert');
+        box.textContent = 'The page script did not load, so the location button and the sub-county list cannot work. ' +
+            'Refresh with Ctrl+F5. If this stays, tell the administrator.';
+        form.insertBefore(box, form.firstChild);
+    });
+</script>
+
 {% endblock %}

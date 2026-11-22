@@ -52,6 +52,10 @@ class TreeSpecies(models.Model):
     oxygen_production_rate = models.FloatField(
         default=0, help_text='Legacy. Not used by the current calculations.')
 
+    needs_review = models.BooleanField(
+        default=False,
+        help_text='Created from a name typed on the registration form. Check the spelling and add the wood density.')
+
     # Inputs for the biomass equation
     wood_density = models.FloatField(
         null=True, blank=True,
@@ -74,6 +78,13 @@ class TreeSpecies(models.Model):
         verbose_name_plural = 'tree species'
 
     def __str__(self):
+        return self.name
+
+    @property
+    def display_label(self):
+        """Common name, with the scientific name in brackets when it differs."""
+        if self.scientific_name and self.scientific_name.lower() != self.name.lower():
+            return f'{self.name} ({self.scientific_name})'
         return self.name
 
     @property
@@ -134,6 +145,9 @@ class Tree(models.Model):
     county = models.ForeignKey(County, on_delete=models.PROTECT)
     subcounty = models.ForeignKey(SubCounty, on_delete=models.PROTECT)
     plot_name = models.CharField(max_length=200)
+    gps_accuracy_m = models.FloatField(
+        null=True, blank=True,
+        help_text='GPS accuracy in metres when the location was captured with a device GPS. Empty if not captured that way.')
 
     # Contributor
     contributor_type = models.CharField(max_length=50, choices=CONTRIBUTOR_TYPE_CHOICES)

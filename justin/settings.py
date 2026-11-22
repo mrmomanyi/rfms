@@ -8,6 +8,8 @@ import os
 import urllib.parse
 from pathlib import Path
 
+import sys
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -100,7 +102,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'justin.wsgi.application'
-ASGI_APPLICATION = 'justin.asgi.application'
+#ASGI_APPLICATION = 'justin.asgi.application'
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +164,11 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
+
+
+if 'test' in sys.argv:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+
 
 LOGIN_URL = '/accounts/login/'
 LOGIN_REDIRECT_URL = '/tree_registration/'
@@ -225,3 +232,15 @@ RFMS_SCORECARD_CACHE_SECONDS = env_int('RFMS_SCORECARD_CACHE_SECONDS', 300)
 RFMS_DUPLICATE_RADIUS_M = 1.0
 # A tree within this distance (metres) triggers a warning, not a rejection
 RFMS_NEARBY_WARNING_M = 10.0
+
+
+# Locations must be captured with the device GPS (not typed or clicked on a map)
+RFMS_REQUIRE_GPS_CAPTURE = env_bool('RFMS_REQUIRE_GPS_CAPTURE', True)
+# Worst GPS accuracy accepted, in metres. A phone outdoors is usually 3 to 15 m.
+RFMS_MAX_GPS_ACCURACY_M = env_int('RFMS_MAX_GPS_ACCURACY_M', 30)
+# How old a GPS reading may be when it is sent, in seconds
+RFMS_MAX_GPS_FIX_AGE_S = 60
+# How long a captured location stays valid for submitting the form, in seconds
+RFMS_GPS_TOKEN_MAX_AGE_S = 900
+# How long the species suggestion list is cached, in seconds
+RFMS_SPECIES_CACHE_SECONDS = env_int('RFMS_SPECIES_CACHE_SECONDS', 60)

@@ -21,6 +21,7 @@
             <dt>Category</dt><dd>{{ tree.get_forest_category_display }}</dd>
             <dt>Plot</dt><dd>{{ tree.plot_name }}</dd>
             <dt>Location</dt><dd>{{ tree.latitude|floatformat:6 }}, {{ tree.longitude|floatformat:6 }}</dd>
+            <dt>GPS accuracy</dt><dd>{% if tree.gps_accuracy_m %}within {{ tree.gps_accuracy_m|num:0 }} m{% else %}Not captured by GPS{% endif %}</dd>
             <dt>Planted</dt><dd>{% if tree.planting_date %}{{ tree.planting_date|date:"d M Y" }}{% else %}Not recorded{% endif %}</dd>
             <dt>Registered</dt><dd>{{ tree.registration_date|date:"d M Y" }}</dd>
             <dt>Credited to</dt><dd>{{ tree.contributor_name }} ({{ tree.get_contributor_type_display }})</dd>

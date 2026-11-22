@@ -19,6 +19,12 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from .gps import check_gps_reading, make_token, read_token
+from .selectors import get_scorecard, species_entries
+from .spatial import find_trees_within, in_kenya
+from .species_names import SIMILAR_MIN_SCORE, clean_species_input, rank_species
+from .species_lookup import find_species
+
 from . import calculations, services
 from .forms import MeasurementForm, SignUpForm
 from .models import County, Measurement, SubCounty, Tree, TreeEvent, TreeSpecies
@@ -100,10 +106,9 @@ def methodology(request):
 # Registration
 # ---------------------------------------------------------------------------
 def _register_tree_from_post(request):
-    """Validate the form and save the tree. Returns the Tree, or None after adding messages."""
+    """Validate the form and save the tree. Returns (tree, similar_species)."""
     data = request.POST
 
-    species = TreeSpecies.objects.filter(pk=_to_int(data.get('species'))).first()
     county = County.objects.filter(pk=_to_int(data.get('county'))).first()
     subcounty = (
         SubCounty.objects.filter(pk=_to_int(data.get('subcounty')), county=county).first()
@@ -119,14 +124,39 @@ def _register_tree_from_post(request):
     height = _to_float(height_raw) if height_raw else None
 
     problems = []
-    if not species:
-        problems.append('Please select a valid tree species.')
+    species_text = None
+    species = None
+    similar = []
+    try:
+        species_text = clean_species_input(data.get('species_name'))
+    except ValueError as exc:
+        problems.append(str(exc))
+    else:
+        species = find_species(species_text)
+        if species is None and not data.get('confirm_new_species'):
+            # Not an exact match. If it is close to a species we already have, ask before creating a duplicate.
+            similar = rank_species(species_text, species_entries(use_cache=False),
+                                   limit=3, min_score=SIMILAR_MIN_SCORE)
+            if similar:
+                problems.append(
+                    f'"{species_text}" looks like a species that is already in the list. '
+                    'Choose one of the suggestions below, or tick the box to add it as a new species.')
     if not county:
         problems.append('Please select a valid county.')
     elif not subcounty:
         problems.append('Please select a sub-county that belongs to the chosen county.')
+    accuracy = None
     if lat is None or lng is None:
-        problems.append('Please set valid coordinates for the tree.')
+        problems.append('Please capture the tree location with your device GPS.')
+    elif settings.RFMS_REQUIRE_GPS_CAPTURE:
+        # The coordinates must be exactly what the GPS capture produced, never typed or edited
+        reading = read_token(data.get('gps_token'), request.user.pk, settings.RFMS_GPS_TOKEN_MAX_AGE_S)
+        if reading is None:
+            problems.append('The GPS location is missing or has expired. Please capture it again.')
+        elif f'{lat:.6f}' != reading['lat'] or f'{lng:.6f}' != reading['lng']:
+            problems.append('The location must come from the GPS capture and cannot be changed by hand.')
+        else:
+            lat, lng, accuracy = float(reading['lat']), float(reading['lng']), reading['acc']
     if planting_raw and planting_date is None:
         problems.append('The planting date is not a valid date.')
     if dbh_raw and dbh is None:
@@ -152,50 +182,59 @@ def _register_tree_from_post(request):
     if problems:
         for text in problems:
             messages.error(request, text)
-        return None
-
-    tree = Tree(
-        species=species, county=county, subcounty=subcounty,
-        latitude=f'{lat:.6f}', longitude=f'{lng:.6f}',
-        plot_name=plot_name,
-        forest_category=data['forest_category'],
-        tree_status=data['tree_status'],
-        contributor_type=data['contributor_type'],
-        contributor_name=contributor_name,
-        planting_date=planting_date,
-        registered_by=request.user,
-    )
-    measurement = None
-    if dbh is not None:
-        measurement = Measurement(
-            tree=tree, measured_on=timezone.localdate(), dbh_cm=dbh,
-            height_m=height, measured_by=request.user)
+        return None, similar
 
     try:
-        tree.full_clean()
-        if measurement:
-            measurement.full_clean(exclude=['tree'])
+        # Everything below is one unit: if the tree fails a check, a new species is not left behind.
+        with transaction.atomic():
+            if species is None:
+                species, _ = TreeSpecies.objects.get_or_create(
+                    name=species_text, defaults={'needs_review': True})
+
+            tree = Tree(
+                species=species, county=county, subcounty=subcounty,
+                latitude=f'{lat:.6f}', longitude=f'{lng:.6f}',
+                plot_name=plot_name,
+                forest_category=data['forest_category'],
+                tree_status=data['tree_status'],
+                contributor_type=data['contributor_type'],
+                contributor_name=contributor_name,
+                planting_date=planting_date,
+                gps_accuracy_m=accuracy,
+                registered_by=request.user,
+            )
+            measurement = None
+            if dbh is not None:
+                measurement = Measurement(
+                    tree=tree, measured_on=timezone.localdate(), dbh_cm=dbh,
+                    height_m=height, measured_by=request.user)
+
+            tree.full_clean()
+            if measurement:
+                measurement.full_clean(exclude=['tree'])
+
+            tree.save()
+            TreeEvent.objects.create(
+                tree=tree, event_type='registered', user=request.user,
+                note='Registered through the website')
+            if measurement:
+                measurement.tree = tree
+                measurement.save()
+                TreeEvent.objects.create(
+                    tree=tree, event_type='measured', user=request.user,
+                    note=f'DBH {dbh:g} cm at registration')
     except ValidationError as exc:
         for text in exc.messages:
             messages.error(request, text)
-        return None
-
-    with transaction.atomic():
-        tree.save()
-        TreeEvent.objects.create(
-            tree=tree, event_type='registered', user=request.user, note='Registered through the website')
-        if measurement:
-            measurement.tree = tree
-            measurement.save()
-            TreeEvent.objects.create(
-                tree=tree, event_type='measured', user=request.user, note=f'DBH {dbh:g} cm at registration')
-    return tree
+        return None, []
+    return tree, []
 
 
 @login_required
 def tree_registration(request):
+    similar_species = []
     if request.method == 'POST':
-        tree = _register_tree_from_post(request)
+        tree, similar_species = _register_tree_from_post(request)
         if tree:
             messages.success(
                 request,
@@ -204,8 +243,9 @@ def tree_registration(request):
 
     posted = request.POST if request.method == 'POST' else {}
     return render(request, 'momanyi/tree_registration.html', {
-        'species': TreeSpecies.objects.all(),
         'counties': County.objects.all(),
+        'similar_species': similar_species,
+        'max_gps_accuracy': settings.RFMS_MAX_GPS_ACCURACY_M,
         'posted': posted,
         'today': timezone.localdate(),
         'default_contributor': request.user.get_full_name() or request.user.username,
@@ -214,7 +254,7 @@ def tree_registration(request):
 
 @require_POST
 def check_coordinate_availability(request):
-    """AJAX: is this spot free? Used by the Validate button on the registration page."""
+    """AJAX: check a GPS reading and the spot. On success it returns a signed token for the form."""
     if not request.user.is_authenticated:
         return JsonResponse({'available': False, 'status': 'error',
                              'message': 'Please log in again.'}, status=401)
@@ -226,13 +266,23 @@ def check_coordinate_availability(request):
 
     lat = _to_float(payload.get('latitude'))
     lng = _to_float(payload.get('longitude'))
+    accuracy = _to_float(payload.get('accuracy'))
+    age = _to_float(payload.get('age_seconds'))
     if lat is None or lng is None:
         return JsonResponse({'available': False, 'status': 'error',
                              'message': 'Coordinates are required and must be numbers.'})
-    if not in_kenya(lat, lng):
+
+    if settings.RFMS_REQUIRE_GPS_CAPTURE:
+        ok, message = check_gps_reading(
+            lat, lng, accuracy, age, settings.RFMS_MAX_GPS_ACCURACY_M, settings.RFMS_MAX_GPS_FIX_AGE_S)
+        if not ok:
+            return JsonResponse({'available': False, 'status': 'error', 'message': message})
+    elif not in_kenya(lat, lng):
         return JsonResponse({'available': False, 'status': 'warning',
                              'message': 'These coordinates are outside Kenya.'})
 
+    result = {'available': True, 'status': 'success', 'accuracy': accuracy,
+              'message': 'Location captured and available for registration.'}
     nearby = find_trees_within(lat, lng, settings.RFMS_NEARBY_WARNING_M)
     if nearby:
         tree, distance = nearby[0]
@@ -241,12 +291,92 @@ def check_coordinate_availability(request):
                 'available': False, 'status': 'error', 'tree_id': tree.tree_id,
                 'distance': round(distance, 2),
                 'message': f'Tree {tree.tree_id} already exists at this location.'})
-        return JsonResponse({
-            'available': True, 'status': 'warning', 'nearest_distance': round(distance, 1),
-            'message': f'Location available. The nearest tree is {distance:.1f} m away.'})
+        result.update({'status': 'warning', 'nearest_distance': round(distance, 1),
+                       'message': f'Location captured. The nearest tree is {distance:.1f} m away.'})
 
-    return JsonResponse({'available': True, 'status': 'success',
-                         'message': 'Location available for registration.'})
+    if settings.RFMS_REQUIRE_GPS_CAPTURE:
+        result['token'] = make_token(request.user.pk, lat, lng, accuracy)
+    return JsonResponse(result)
+
+
+@require_GET
+def species_search(request):
+    """AJAX: suggestions while typing. Understands prefixes, words inside names, and small spelling mistakes."""
+    text = (request.GET.get('q') or '').strip()
+    if len(text) < 2:
+        return JsonResponse({'results': []})
+    results = rank_species(text, species_entries(), limit=8)
+    return JsonResponse({'results': [
+        {'id': r['id'], 'label': r['label'], 'similar': r['similar']} for r in results]})
+
+
+@login_required
+def tree_registration(request):
+    similar_species = []
+    if request.method == 'POST':
+        tree, similar_species = _register_tree_from_post(request)
+        if tree:
+            messages.success(
+                request,
+                f'Tree {tree.tree_id} registered successfully for {tree.contributor_name}.')
+            return redirect('tree_detail', tree_id=tree.tree_id)
+
+    posted = request.POST if request.method == 'POST' else {}
+    return render(request, 'momanyi/tree_registration.html', {
+        'counties': County.objects.all(),
+        'similar_species': similar_species,
+        'max_gps_accuracy': settings.RFMS_MAX_GPS_ACCURACY_M,
+        'posted': posted,
+        'today': timezone.localdate(),
+        'default_contributor': request.user.get_full_name() or request.user.username,
+    })
+
+
+@require_POST
+def check_coordinate_availability(request):
+    """AJAX: check a GPS reading and the spot. On success it returns a signed token for the form."""
+    if not request.user.is_authenticated:
+        return JsonResponse({'available': False, 'status': 'error',
+                             'message': 'Please log in again.'}, status=401)
+    try:
+        payload = json.loads(request.body or b'{}')
+    except ValueError:
+        return JsonResponse({'available': False, 'status': 'error',
+                             'message': 'Invalid request.'}, status=400)
+
+    lat = _to_float(payload.get('latitude'))
+    lng = _to_float(payload.get('longitude'))
+    accuracy = _to_float(payload.get('accuracy'))
+    age = _to_float(payload.get('age_seconds'))
+    if lat is None or lng is None:
+        return JsonResponse({'available': False, 'status': 'error',
+                             'message': 'Coordinates are required and must be numbers.'})
+
+    if settings.RFMS_REQUIRE_GPS_CAPTURE:
+        ok, message = check_gps_reading(
+            lat, lng, accuracy, age, settings.RFMS_MAX_GPS_ACCURACY_M, settings.RFMS_MAX_GPS_FIX_AGE_S)
+        if not ok:
+            return JsonResponse({'available': False, 'status': 'error', 'message': message})
+    elif not in_kenya(lat, lng):
+        return JsonResponse({'available': False, 'status': 'warning',
+                             'message': 'These coordinates are outside Kenya.'})
+
+    result = {'available': True, 'status': 'success', 'accuracy': accuracy,
+              'message': 'Location captured and available for registration.'}
+    nearby = find_trees_within(lat, lng, settings.RFMS_NEARBY_WARNING_M)
+    if nearby:
+        tree, distance = nearby[0]
+        if distance <= settings.RFMS_DUPLICATE_RADIUS_M:
+            return JsonResponse({
+                'available': False, 'status': 'error', 'tree_id': tree.tree_id,
+                'distance': round(distance, 2),
+                'message': f'Tree {tree.tree_id} already exists at this location.'})
+        result.update({'status': 'warning', 'nearest_distance': round(distance, 1),
+                       'message': f'Location captured. The nearest tree is {distance:.1f} m away.'})
+
+    if settings.RFMS_REQUIRE_GPS_CAPTURE:
+        result['token'] = make_token(request.user.pk, lat, lng, accuracy)
+    return JsonResponse(result)
 
 
 @require_GET

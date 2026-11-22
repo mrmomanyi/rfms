@@ -4,10 +4,11 @@ from datetime import timedelta
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from momanyi.gps import make_token
 from momanyi.models import County, Measurement, SubCounty, Tree, TreeEvent, TreeSpecies
 
 
@@ -26,12 +27,15 @@ class BaseCase(TestCase):
 
     def payload(self, **overrides):
         data = {
-            'species': self.species.pk, 'county': self.county.pk, 'subcounty': self.sub.pk,
+            'species_name': self.species.name, 'county': self.county.pk, 'subcounty': self.sub.pk,
             'plot_name': 'Block A', 'forest_category': 'afforestation', 'tree_status': 'alive',
             'latitude': '-0.303100', 'longitude': '36.080000',
             'contributor_type': 'individual', 'contributor_name': 'Wanjiku Kamau',
         }
         data.update(overrides)
+        if 'gps_token' not in overrides:       # a location captured by the GPS, as the page would send it
+            data['gps_token'] = make_token(
+                self.user.pk, float(data['latitude']), float(data['longitude']), 5.0)
         return data
 
     def make_tree(self, **extra):
@@ -95,7 +99,7 @@ class RegistrationTests(BaseCase):
 
     def test_missing_species_is_rejected(self):
         self.client.force_login(self.user)
-        self.client.post(reverse('tree_registration'), self.payload(species=''))
+        self.client.post(reverse('tree_registration'), self.payload(species_name=''))
         self.assertEqual(Tree.objects.count(), 0)
 
     def test_height_without_diameter_is_rejected(self):
@@ -105,16 +109,17 @@ class RegistrationTests(BaseCase):
 
     def test_failed_form_keeps_what_was_typed(self):
         self.client.force_login(self.user)
-        response = self.client.post(reverse('tree_registration'), self.payload(species='', plot_name='My plot'))
+        response = self.client.post(reverse('tree_registration'), self.payload(species_name='', plot_name='My plot'))
         self.assertContains(response, 'My plot')
 
 
 class AjaxTests(BaseCase):
 
-    def post_json(self, lat, lng):
-        return self.client.post(reverse('check_coordinate_availability'),
-                                data=json.dumps({'latitude': lat, 'longitude': lng}),
-                                content_type='application/json')
+    def post_json(self, lat, lng, accuracy=5, age=2):
+        return self.client.post(
+            reverse('check_coordinate_availability'),
+            data=json.dumps({'latitude': lat, 'longitude': lng, 'accuracy': accuracy, 'age_seconds': age}),
+            content_type='application/json')
 
     def test_requires_login(self):
         self.assertEqual(self.post_json('-0.3', '36.08').status_code, 401)
@@ -202,7 +207,6 @@ class PageTests(BaseCase):
         response = self.client.get(reverse('index'))
         self.assertContains(response, reverse('logout'))
 
-
 class TreeDetailTests(BaseCase):
 
     def test_detail_page_loads(self):
@@ -211,8 +215,8 @@ class TreeDetailTests(BaseCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Grevillea')
 
-        def test_detail_page_with_a_measurement_that_has_no_recorder(self):
-            tree = self.make_tree()
+    def test_detail_page_with_a_measurement_that_has_no_recorder(self):
+        tree = self.make_tree()
         Measurement.objects.create(tree=tree, dbh_cm=14, height_m=8, measured_by=None)
         response = self.client.get(reverse('tree_detail', args=[tree.tree_id]))
         self.assertEqual(response.status_code, 200)
@@ -338,3 +342,246 @@ class AdminTests(BaseCase):
         tree.save()
         response = self.client.get(reverse('carbon_score'))
         self.assertContains(response, 'No trees match')
+
+
+class SpeciesSearchTests(BaseCase):
+
+    def setUp(self):
+        super().setUp()
+        TreeSpecies.objects.create(name='Mukau', scientific_name='Melia volkensii')
+        TreeSpecies.objects.create(name='Neem', scientific_name='Azadirachta indica')
+
+    def labels(self, text):
+        data = self.client.get(reverse('species_search'), {'q': text}).json()
+        return [r['label'] for r in data['results']]
+
+    def test_search_by_common_name(self):
+        self.assertEqual(self.labels('muk'), ['Mukau (Melia volkensii)'])
+
+    def test_search_by_scientific_name(self):
+        self.assertEqual(self.labels('azadir'), ['Neem (Azadirachta indica)'])
+
+    def test_names_starting_with_the_text_come_first(self):
+        TreeSpecies.objects.create(name='Blue gum', scientific_name='Eucalyptus grandis')
+        TreeSpecies.objects.create(name='Grandis hybrid')
+        self.assertEqual(self.labels('grand')[0], 'Grandis hybrid')
+
+    def test_short_text_returns_nothing(self):
+        self.assertEqual(self.labels('m'), [])
+
+    def test_results_are_limited(self):
+        for i in range(30):
+            TreeSpecies.objects.create(name=f'Acacia {i:02d}')
+        self.assertEqual(len(self.labels('acacia')), 8)
+
+    def test_registration_page_no_longer_lists_every_species(self):
+        TreeSpecies.objects.create(name='Unlisted species name')
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get(reverse('tree_registration')), 'Unlisted species name')
+
+    def test_failed_form_keeps_the_typed_species(self):
+        self.client.force_login(self.user)
+        response = self.client.post(reverse('tree_registration'), self.payload(plot_name=''))
+        self.assertContains(response, 'value="Grevillea"')
+
+
+class TypedSpeciesTests(BaseCase):
+    """The species is typed as free text. It is matched to a known species, or a new one is created."""
+
+    def register(self, **overrides):
+        self.client.force_login(self.user)
+        return self.client.post(reverse('tree_registration'), self.payload(**overrides))
+
+    def test_known_name_is_matched_ignoring_capitals_and_spaces(self):
+        self.register(species_name='  grevillea ')
+        self.assertEqual(Tree.objects.get().species, self.species)
+        self.assertEqual(TreeSpecies.objects.count(), 1)
+
+    def test_scientific_name_matches_too(self):
+        self.species.scientific_name = 'Grevillea robusta'
+        self.species.save()
+        self.register(species_name='GREVILLEA ROBUSTA')
+        self.assertEqual(Tree.objects.get().species, self.species)
+
+    def test_suggestion_label_is_understood(self):
+        mukau = TreeSpecies.objects.create(name='Mukau', scientific_name='Melia volkensii')
+        self.register(species_name='Mukau (Melia volkensii)')
+        self.assertEqual(Tree.objects.get().species, mukau)
+
+    def test_unknown_name_creates_a_species_flagged_for_review(self):
+        self.register(species_name='kei apple')
+        species = Tree.objects.get().species
+        self.assertEqual(species.name, 'Kei apple')
+        self.assertTrue(species.needs_review)
+        self.assertIsNone(species.wood_density)
+
+    def test_second_person_typing_the_same_new_name_reuses_it(self):
+        self.register(species_name='Kei apple')
+        self.register(species_name='KEI APPLE', latitude='-0.304000')
+        self.assertEqual(TreeSpecies.objects.filter(name__iexact='kei apple').count(), 1)
+
+    def test_blank_or_junk_names_are_rejected(self):
+        for bad in ('', ' ', 'x', '1234', '!!'):
+            with self.subTest(name=bad):
+                self.register(species_name=bad)
+        self.assertEqual(Tree.objects.count(), 0)
+        self.assertEqual(TreeSpecies.objects.count(), 1)
+
+    def test_overlong_name_is_rejected(self):
+        self.register(species_name='a' * 101)
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_failed_registration_does_not_leave_a_new_species_behind(self):
+        self.register(species_name='Brand new species', subcounty=self.other_sub.pk)
+        self.assertEqual(Tree.objects.count(), 0)
+        self.assertFalse(TreeSpecies.objects.filter(name='Brand new species').exists())
+
+    def test_new_species_uses_the_default_density_and_is_flagged_on_the_page(self):
+        self.register(species_name='Kei apple')
+        response = self.client.get(reverse('carbon_score'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'default wood density')
+
+
+class SimilarSpeciesTests(BaseCase):
+    """Suggestions tolerate spelling mistakes, and near-duplicates are caught before they are created."""
+
+    def register(self, **overrides):
+        self.client.force_login(self.user)
+        return self.client.post(reverse('tree_registration'), self.payload(**overrides))
+
+    def test_suggestions_find_a_misspelt_name(self):
+        data = self.client.get(reverse('species_search'), {'q': 'gravil'}).json()
+        self.assertEqual(data['results'][0]['label'], 'Grevillea')
+        self.assertTrue(data['results'][0]['similar'])
+
+    def test_a_close_misspelling_is_not_created_silently(self):
+        response = self.register(species_name='Gravillea')
+        self.assertEqual(Tree.objects.count(), 0)
+        self.assertEqual(TreeSpecies.objects.count(), 1)
+        self.assertContains(response, 'Did you mean')
+        self.assertContains(response, 'data-fill="Grevillea"')
+
+    def test_confirming_creates_the_new_species(self):
+        self.register(species_name='Gravillea', confirm_new_species='1')
+        self.assertEqual(Tree.objects.count(), 1)
+        self.assertTrue(TreeSpecies.objects.get(name='Gravillea').needs_review)
+
+    def test_a_different_species_in_the_same_genus_is_not_questioned(self):
+        TreeSpecies.objects.create(name='Acacia xanthophloea')
+        self.register(species_name='Acacia tortilis')
+        self.assertEqual(Tree.objects.count(), 1)
+        self.assertTrue(TreeSpecies.objects.filter(name='Acacia tortilis').exists())
+
+    def test_choosing_the_suggestion_uses_the_existing_species(self):
+        self.register(species_name='Grevillea')
+        self.assertEqual(TreeSpecies.objects.count(), 1)
+        self.assertEqual(Tree.objects.get().species, self.species)
+
+
+class GpsLockTests(BaseCase):
+    """Locations must come from a GPS capture. Typed or edited coordinates are refused."""
+
+    def register(self, **overrides):
+        self.client.force_login(self.user)
+        return self.client.post(reverse('tree_registration'), self.payload(**overrides))
+
+    def endpoint(self, **kwargs):
+        self.client.force_login(self.user)
+        return self.client.post(
+            reverse('check_coordinate_availability'), data=json.dumps(kwargs),
+            content_type='application/json').json()
+
+    # -- the capture check ---------------------------------------------------
+    def test_good_reading_is_accepted_and_gets_a_token(self):
+        data = self.endpoint(latitude='-0.3031', longitude='36.08', accuracy=8, age_seconds=3)
+        self.assertTrue(data['available'])
+        self.assertTrue(data['token'])
+
+    def test_rough_reading_is_refused(self):
+        data = self.endpoint(latitude='-0.3031', longitude='36.08', accuracy=500, age_seconds=3)
+        self.assertFalse(data['available'])
+        self.assertIn('accuracy', data['message'])
+        self.assertNotIn('token', data)
+
+    def test_old_reading_is_refused(self):
+        data = self.endpoint(latitude='-0.3031', longitude='36.08', accuracy=8, age_seconds=3600)
+        self.assertFalse(data['available'])
+
+    def test_reading_without_accuracy_is_refused(self):
+        data = self.endpoint(latitude='-0.3031', longitude='36.08')
+        self.assertFalse(data['available'])
+
+    def test_a_taken_spot_gets_no_token(self):
+        self.make_tree()
+        data = self.endpoint(latitude='-0.3031', longitude='36.08', accuracy=8, age_seconds=3)
+        self.assertFalse(data['available'])
+        self.assertNotIn('token', data)
+
+    # -- the registration ----------------------------------------------------
+    def test_registration_without_a_token_is_refused(self):
+        self.register(gps_token='')
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_typed_coordinates_with_no_capture_are_refused(self):
+        self.client.force_login(self.user)
+        data = self.payload()
+        del data['gps_token']
+        self.client.post(reverse('tree_registration'), data)
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_editing_the_coordinates_after_capture_is_refused(self):
+        token = make_token(self.user.pk, -0.3031, 36.08, 5.0)
+        self.register(gps_token=token, latitude='-1.286389', longitude='36.817223')   # far from the capture
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_even_a_tiny_edit_is_refused(self):
+        token = make_token(self.user.pk, -0.3031, 36.08, 5.0)
+        self.register(gps_token=token, latitude='-0.303101')
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_another_persons_token_is_refused(self):
+        token = make_token(self.other.pk, -0.3031, 36.08, 5.0)
+        self.register(gps_token=token)
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_garbage_token_is_refused(self):
+        self.register(gps_token='not-a-real-token')
+        self.assertEqual(Tree.objects.count(), 0)
+
+    @override_settings(RFMS_GPS_TOKEN_MAX_AGE_S=-1)
+    def test_expired_token_is_refused(self):
+        self.register()
+        self.assertEqual(Tree.objects.count(), 0)
+
+    def test_full_flow_capture_then_register_stores_the_accuracy(self):
+        data = self.endpoint(latitude='-0.303100', longitude='36.080000', accuracy=7.4, age_seconds=2)
+        self.client.post(reverse('tree_registration'),
+                         self.payload(gps_token=data['token'], latitude='-0.303100', longitude='36.080000'))
+        tree = Tree.objects.get()
+        self.assertEqual(tree.gps_accuracy_m, 7.4)
+        self.assertEqual(str(tree.latitude), '-0.30310000')
+
+    @override_settings(RFMS_REQUIRE_GPS_CAPTURE=False)
+    def test_the_rule_can_be_switched_off_for_imports_and_tests(self):
+        self.client.force_login(self.user)
+        data = self.payload()
+        del data['gps_token']
+        self.client.post(reverse('tree_registration'), data)
+        self.assertEqual(Tree.objects.count(), 1)
+        self.assertIsNone(Tree.objects.get().gps_accuracy_m)
+
+    # -- the page ------------------------------------------------------------
+    def test_page_offers_only_gps_capture(self):
+        self.client.force_login(self.user)
+        response = self.client.get(reverse('tree_registration'))
+        self.assertContains(response, 'capture-gps-btn')
+        for removed in ('manual-latitude', 'manual-longitude', 'search-btn', 'method-manual'):
+            self.assertNotContains(response, removed)
+
+    def test_coordinate_fields_are_read_only(self):
+        self.client.force_login(self.user)
+        html = self.client.get(reverse('tree_registration')).content.decode()
+        for field in ('id="latitude"', 'id="longitude"'):
+            start = html.index(field)
+            self.assertIn('readonly', html[start:html.index('>', start)])

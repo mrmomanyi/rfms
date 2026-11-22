@@ -11,6 +11,7 @@ urlpatterns = [
     path('tree_registration/', views.tree_registration, name='tree_registration'),
     path('check-coordinates/', views.check_coordinate_availability, name='check_coordinate_availability'),
     path('get-subcounties/', views.get_subcounties, name='get_subcounties'),
+    path('species-search/', views.species_search, name='species_search'),
     path('trees/<str:tree_id>/', views.tree_detail, name='tree_detail'),
     path('trees/<str:tree_id>/measure/', views.add_measurement, name='add_measurement'),
 

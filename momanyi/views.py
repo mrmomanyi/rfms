@@ -3,6 +3,7 @@ import csv
 import json
 import logging
 import math
+import hashlib
 from datetime import datetime, timedelta
 
 from django.conf import settings
@@ -595,9 +596,19 @@ def forest_map(request):
 # ---------------------------------------------------------------------------
 # Data endpoints
 # ---------------------------------------------------------------------------
+def _plot_key(tree):
+    """An anonymous label that is the same for every tree in one plot (county + plot name + contributor).
+
+    The contributor's name is mixed in so two groups that both call their plot "Block A" stay separate,
+    but only a short hash is published, never the name.
+    """
+    raw = f'{tree.county_id}|{tree.plot_name.strip().lower()}|{tree.contributor_name.strip().lower()}'
+    return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:10]
+
+
 @require_GET
 def tree_data_api(request):
-    """GeoJSON of all trees for the map. Contributor names are deliberately left out."""
+    """GeoJSON of all trees for the map. Contributor names are deliberately left out. Trees of one plot share a plot_key."""
     trees = (
         Tree.objects.filter(is_active=True)
         .exclude(verification_status='rejected')
@@ -613,6 +624,8 @@ def tree_data_api(request):
             'status': t.tree_status,
             'verification': t.verification_status,
             'category': t.forest_category,
+            'plot': t.plot_name,
+            'plot_key': _plot_key(t),
         },
     } for t in trees]
     return JsonResponse({'type': 'FeatureCollection', 'features': features})

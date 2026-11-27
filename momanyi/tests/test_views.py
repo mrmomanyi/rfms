@@ -270,6 +270,28 @@ class DataEndpointTests(BaseCase):
         self.assertEqual(len(data['features']), 1)
         self.assertNotIn('Wanjiku', json.dumps(data))
 
+    def test_api_gives_every_tree_in_a_plot_the_same_key(self):
+        self.make_tree()
+        self.make_tree(latitude='-0.303140')                                   # same plot, same contributor
+        self.make_tree(latitude='-0.304000', plot_name='Block B')              # a different plot
+        features = self.client.get(reverse('tree_data_api')).json()['features']
+        keys = [f['properties']['plot_key'] for f in features]
+        self.assertEqual(len(features), 3)
+        self.assertEqual(len(set(keys)), 2)
+        self.assertEqual({f['properties']['plot'] for f in features}, {'Block A', 'Block B'})
+
+    def test_same_plot_name_from_different_contributors_is_kept_apart(self):
+        self.make_tree()
+        self.make_tree(latitude='-0.304000', contributor_name='Someone Else')
+        keys = {f['properties']['plot_key'] for f in self.client.get(reverse('tree_data_api')).json()['features']}
+        self.assertEqual(len(keys), 2)
+
+    def test_plot_key_does_not_reveal_the_contributor(self):
+        self.make_tree()
+        text = json.dumps(self.client.get(reverse('tree_data_api')).json())
+        self.assertNotIn('Wanjiku', text)
+        self.assertNotIn('wanjiku', text)
+
     def test_csv_export_needs_staff(self):
         self.assertEqual(self.client.get(reverse('export_trees_csv')).status_code, 302)
         self.client.force_login(self.user)
